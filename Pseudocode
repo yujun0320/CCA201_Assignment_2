@@ -1,0 +1,33 @@
+SHARED RESOURCES:
+    available_tickets : Integer = INITIAL_TICKETS
+    booking_log       : List of BookingRecord = []
+    rw_lock           : SharedMutex (supports shared_lock and unique_lock)
+
+PROCEDURE Viewer(viewer_id):
+    // Acquire shared (read) lock so multiple viewers can browse concurrently
+    rw_lock.acquire_shared_lock()
+    TRY
+        current_tickets = available_tickets
+        PRINT "Viewer " + viewer_id + " sees " + current_tickets + " tickets available"
+    FINALLY
+        rw_lock.release_shared_lock()
+    END TRY
+END PROCEDURE
+
+PROCEDURE Buyer(buyer_id, requested_tickets):
+    // Acquire exclusive (write) lock so inventory and log updates are atomic
+    rw_lock.acquire_unique_lock()
+    TRY
+        IF available_tickets >= requested_tickets THEN
+            available_tickets = available_tickets - requested_tickets
+            APPEND BookingRecord(buyer_id, requested_tickets, status="CONFIRMED") TO booking_log
+            PRINT "Buyer " + buyer_id + " booked " + requested_tickets +
+                  " ticket(s). Remaining: " + available_tickets
+        ELSE
+            APPEND BookingRecord(buyer_id, requested_tickets, status="REJECTED") TO booking_log
+            PRINT "Buyer " + buyer_id + " failed: only " + available_tickets + " left"
+        END IF
+    FINALLY
+        rw_lock.release_unique_lock()
+    END TRY
+END PROCEDURE
