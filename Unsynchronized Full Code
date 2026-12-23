@@ -1,0 +1,194 @@
+#include <chrono>
+#include <iomanip>
+#include <iostream>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+using namespace std;
+
+struct BookingRecord {
+    int buyer_id;
+    int requested_tickets;
+    string status;
+};
+
+struct ReadRecord {
+    int viewer_id;
+    int value_read;
+};
+
+// Shared ticket inventory
+int available_tickets = 0;
+vector<BookingRecord> booking_log;
+vector<ReadRecord> read_log;
+
+// Utility mutexes ONLY for clean output and safe log recording
+mutex cout_mutex;
+mutex log_mutex;
+int event_seq = 0;
+chrono::steady_clock::time_point scenario_start;
+
+//Reset all the data of previous scenario
+void reset_scenario(const string& title, int initial_tickets) {
+    available_tickets = initial_tickets;
+    booking_log.clear();
+    read_log.clear();
+    event_seq = 0;
+    scenario_start = chrono::steady_clock::now();
+	
+    cout << "\n" << title << "\n";
+    cout << "Initial tickets: " << initial_tickets << "\n";
+    cout << "----------------------------------------------------------------------------------------\n";
+}
+
+//Locks cout_mutex and calculate the time scenario has passed
+void log_event(const string& message) {
+    lock_guard<mutex> guard(cout_mutex);
+    int seq = ++event_seq;
+    auto ms = chrono::duration_cast<chrono::milliseconds>(
+                  chrono::steady_clock::now() - scenario_start)
+                  .count();
+
+    cout << seq << ". [+" << ms << "ms] " << message << "\n";
+}
+
+//Simulates a reader
+void viewer_thread(int viewer_id) {
+    int current = available_tickets; 
+    this_thread::sleep_for(chrono::milliseconds(15));
+
+    {
+        lock_guard<mutex> lg(log_mutex);
+        read_log.push_back({viewer_id, current});
+    }
+
+    log_event("Viewer " + to_string(viewer_id)
+              + " read the tickets (tickets read = " + to_string(current) + ")");
+}
+
+//Simulates a writer
+void buyer_thread(int buyer_id, int requested_tickets) {
+    if (requested_tickets <= 0) {
+        log_event("Buyer " + to_string(buyer_id)
+                  + " was rejected (invalid request: " + to_string(requested_tickets) + ")");
+        return;
+    }
+
+    // Intentional Check-Then-Act (TOCTOU) race condition
+    int current = available_tickets;
+    if (current >= requested_tickets) {
+        // Artificial delay widens the race window so bugs trigger
+        this_thread::sleep_for(chrono::milliseconds(20));
+
+        int updated = current - requested_tickets;
+        available_tickets = updated;
+
+        {
+            lock_guard<mutex> lg(log_mutex);
+            booking_log.push_back({buyer_id, requested_tickets, "CONFIRMED"});
+        }
+
+        log_event("Buyer " + to_string(buyer_id) + " read and bought "
+                  + to_string(requested_tickets) + " ticket(s) (tickets read = "
+                  + to_string(current) + " & tickets wrote = " + to_string(updated) + ")");
+    } 
+	else {
+        	{
+            	lock_guard<mutex> lg(log_mutex);
+            	booking_log.push_back({buyer_id, requested_tickets, "REJECTED"});
+        	}
+
+        log_event("Buyer " + to_string(buyer_id) + " tried to buy "
+                  + to_string(requested_tickets) + " ticket(s) but was rejected (tickets read = "
+                  + to_string(current) + ")");
+    }
+}
+
+void print_summary(int initial_tickets) {
+    int total_confirmed = 0;
+    for (const auto& rec : booking_log) {
+        if (rec.status == "CONFIRMED") {
+            total_confirmed += rec.requested_tickets;
+        }
+    }
+    int expected = initial_tickets - total_confirmed;
+
+    // Check if any viewer read a stale value compared to the final count
+    int stale_viewer_id = -1;
+    int stale_value = -1;
+    for (const auto& r : read_log) {
+        if (r.value_read != available_tickets) {
+            stale_viewer_id = r.viewer_id;
+            stale_value = r.value_read;
+            break;
+        }
+    }
+    
+    cout << "----------------------------------------------------------------------------------------\n";
+    cout << "Final available_tickets: " << available_tickets << "\n";
+    cout << "Total confirmed sold: " << total_confirmed << "\n";
+    cout << "Expected remaining: " << expected << "\n";
+
+    if (available_tickets < 0 || expected < 0) {
+        cout << "\n*Result: Bug occurs, overselling / negative inventory\n";
+    } 
+	else if (available_tickets != expected) {
+        cout << "\n*Result: Bug occurs, lost update because final tickets = "
+             << available_tickets << " but expected = " << expected << "\n";
+    } 
+	else if (stale_viewer_id != -1) {
+        cout << "\n*Result: Bug occurs, viewer " << stale_viewer_id
+             << " read " << stale_value << " tickets even though the actual value is "
+             << available_tickets << "\n";
+    } 
+	else {
+        cout << "\n*Result: Consistent and no bugs\n";
+    }
+    cout << "\n============================================================================================================\n";
+}
+
+int main() {
+    //Scenario 1: Concurrent Readers (Reader - Reader)
+    reset_scenario("SCENARIO 1: Concurrent Readers (Viewer 1 & Viewer 2)", 10);
+    {
+        thread v1(viewer_thread, 1);
+        thread v2(viewer_thread, 2);
+        v1.join();
+        v2.join();
+    }
+    print_summary(10);
+
+    //Scenario 2: Writer starts first, Reader reads mid-write (Stale Read)
+    reset_scenario("SCENARIO 2: Writer vs Reader (Buyer 1 buys 1, Viewer 2 reads mid-write)", 10);
+    {
+        thread b1(buyer_thread, 1, 1);
+        this_thread::sleep_for(chrono::milliseconds(5)); // Let Buyer 1 enter write window
+        thread v2(viewer_thread, 2);
+        b1.join();
+        v2.join();
+    }
+    print_summary(10);
+
+    //Scenario 3: Concurrent Writers (Lost Update)
+    reset_scenario("SCENARIO 3: Concurrent Writers (Buyer 3 buys 2, Buyer 4 buys 1)", 10);
+    {
+        thread b3(buyer_thread, 3, 2);
+        thread b4(buyer_thread, 4, 1);
+        b3.join();
+        b4.join();
+    }
+    print_summary(10);
+
+    //Scenario 4: Overselling
+    reset_scenario("SCENARIO 4: Overselling (2 left; Buyer 5 & 6 each buy 2)", 2);
+    {
+        thread b5(buyer_thread, 5, 2);
+        thread b6(buyer_thread, 6, 2);
+        b5.join();
+        b6.join();
+    }
+    print_summary(2);
+
+    return 0;
+}
